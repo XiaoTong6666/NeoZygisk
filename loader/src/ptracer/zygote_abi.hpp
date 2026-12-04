@@ -2,11 +2,13 @@
 
 #include <sys/types.h>
 
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
-#include "main.hpp"
+#include "control_protocol.hpp"
 #include "types.hpp"
 
 class AppMonitor;
@@ -26,13 +28,17 @@ public:
     /// Live-attach to this ABI's zygote and to system_server if they are up and not yet
     /// hooked. Each attach is waited for, so the answer covers the heartbeat as well. The
     /// flag reaches the daemon's module scan, for the rearm that asked for it.
-    RearmResult rearm(bool ignore_disable);
+    RearmResult rearm(bool ignore_disable, bool steady_only = false);
 
     const Status& get_status() const;
 
-    /// Records that a process answered the daemon's heartbeat, the only proof that it
-    /// carries working hooks.
+    /// Records successful injector completion for the active daemon session.
     void notify_injected(pid_t pid);
+    void begin_injection(pid_t pid);
+    bool is_pending_injection(pid_t pid) const;
+    std::vector<pid_t> recovery_candidates();
+    void finish_injection(pid_t pid, int status);
+    void notify_reaped(pid_t pid);
     void set_daemon_info(std::string_view info);
     void set_daemon_crashed(std::string_view error);
 
@@ -40,6 +46,8 @@ public:
     const std::string program_path_;
 
 private:
+    bool can_accept_confirmation() const;
+    void invalidate_daemon_session(std::string_view reason);
     bool is_in_crash_loop();
 
     /// Starts this ABI's daemon if no live one is recorded. The started flag reports whether
@@ -47,8 +55,9 @@ private:
     bool ensure_daemon_created(bool* started = nullptr);
 
     /// Runs `tracer trace <pid> <mode_flag>` for one running process and waits for it.
-    /// Returns whether the injector reported hooks; the library stays mapped either way.
-    bool attach_running(pid_t pid, const char* mode_flag, const char* what);
+    /// Deferred is retryable and unmapped; Failed also covers mapped-only payloads.
+    enum class AttachResult { Injected, Deferred, Failed };
+    AttachResult attach_running(pid_t pid, const char* mode_flag, const char* what);
 
     Status status_;
     StartCounter counter;
@@ -56,6 +65,7 @@ private:
     /// The processes whose hooks the current daemon confirmed, which is what tells a hooked
     /// zygote from one that merely has the library mapped. Dropped when a new daemon starts.
     std::set<pid_t> hooked_;
+    std::map<pid_t, pid_t> pending_injections_;
 
     /// Absolute paths, resolved once from /proc/self/exe. A hot install renames the live
     /// module directory into ksud's trash rather than deleting it, so a relative path would

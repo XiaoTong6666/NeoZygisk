@@ -27,10 +27,12 @@ inline const char *name_of(TracingState state) {
 /// What is known about this ABI's zygote. A library mapped into a zygote whose heartbeat no
 /// daemon ever answered is worth a state of its own: we do not inject over a mapping that is
 /// already there, so the hooks it is missing arrive only with a fresh zygote.
-enum class ZygoteState { NotInjected, Injected, NeedsRestart };
+enum class ZygoteState { NotInjected, Injecting, Injected, NeedsRestart };
 
 inline const char *name_of(ZygoteState state) {
     switch (state) {
+    case ZygoteState::Injecting:
+        return "injecting";
     case ZygoteState::Injected:
         return "injected";
     case ZygoteState::NeedsRestart:
