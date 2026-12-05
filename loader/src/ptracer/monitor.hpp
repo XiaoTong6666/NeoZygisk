@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "event_loop.hpp"
-#include "main.hpp"
+#include "control_protocol.hpp"
 #include "types.hpp"
 #include "zygote_abi.hpp"
 
