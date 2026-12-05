@@ -324,6 +324,9 @@ struct HookContext {
     bool should_spoof_maps = false;
     bool should_unmap = false;
     bool skip_hooking_unloader = false;
+    bool unloader_hooked = false;
+    bool unloader_attempted = false;
+    bool zygote_jni_hooked = false;
     bool zygote_unmounted = false;
     jint MODIFIER_NATIVE = 0;
     jmethodID member_getModifiers = nullptr;
@@ -333,12 +336,12 @@ struct HookContext {
 
     HookContext(void *start_addr, size_t block_size);
 
-    void hook_plt();
-    void hook_unloader();
+    bool hook_plt();
+    bool hook_unloader();
     void restore_plt_hook();
-    void hook_zygote_jni();
+    bool hook_zygote_jni();
     void restore_zygote_hook(JNIEnv *env);
-    void hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods methods);
+    bool hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods methods);
 
 private:
     void register_hook(dev_t dev, ino_t inode, const char *symbol, void *new_func, void **old_func);

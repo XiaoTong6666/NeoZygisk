@@ -8,6 +8,8 @@
 #include <unistd.h>
 #include <unwind.h>
 
+#include <array>
+#include <cstdlib>
 #include <cstring>
 #include <lsplt.hpp>
 
@@ -124,7 +126,7 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
 
 DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *default_value) {
     if (!g_hook->skip_hooking_unloader) {
-        g_hook->hook_unloader();
+        if (!g_hook->hook_unloader()) return old_property_get(key, value, default_value);
         g_hook->skip_hooking_unloader = true;
         for (auto it = g_hook->plt_backup.rbegin(); it != g_hook->plt_backup.rend(); ++it) {
             const auto &[dev, inode, sym, old_func] = *it;
@@ -177,11 +179,13 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
 
 #undef DCL_HOOK_FUNC
 
-void trigger_zygote_hooks() {
+bool trigger_zygote_hooks() {
     LOGI("triggering zygote hook sequence");
-    new_strdup(kZygoteInit);
+    if (!g_hook->hook_unloader()) return false;
+    if (!g_hook->hook_zygote_jni()) return false;
     char buf[PROP_VALUE_MAX];
     new_property_get("ro.product.cpu.abi", buf, "0");
+    return g_hook->skip_hooking_unloader && g_hook->zygote_jni_hooked;
 }
 
 // -----------------------------------------------------------------
@@ -265,7 +269,7 @@ void HookContext::register_hook(dev_t dev, ino_t inode, const char *symbol, void
 
 #define PLT_HOOK_REGISTER(DEV, INODE, NAME) PLT_HOOK_REGISTER_SYM(DEV, INODE, #NAME, NAME)
 
-void HookContext::hook_plt() {
+bool HookContext::hook_plt() {
     ino_t android_runtime_inode = 0;
     dev_t android_runtime_dev = 0;
 
@@ -282,15 +286,21 @@ void HookContext::hook_plt() {
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, strdup);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, property_get);
 
-    if (!lsplt::CommitHook(cached_map_infos)) LOGE("HookContext::hook_plt failed");
+    const bool committed = lsplt::CommitHook(cached_map_infos);
+    if (!committed) LOGE("HookContext::hook_plt failed");
 
     // Remove unhooked methods
     plt_backup.erase(std::remove_if(plt_backup.begin(), plt_backup.end(),
                                     [](auto &t) { return *std::get<3>(t) == nullptr; }),
                      plt_backup.end());
+    return committed && plt_backup.size() == 4 && old_fork && old_unshare && old_strdup &&
+           old_property_get;
 }
 
-void HookContext::hook_unloader() {
+bool HookContext::hook_unloader() {
+    // A failed commit may have consumed requests or patched only some slots.
+    // Never interpret a later empty CommitHook() as proof of success.
+    if (unloader_attempted) return unloader_hooked;
     ino_t art_inode = 0;
     dev_t art_dev = 0;
 
@@ -303,10 +313,15 @@ void HookContext::hook_unloader() {
         }
     }
 
+    if (!art_inode) return false;
+    unloader_attempted = true;
     PLT_HOOK_REGISTER(art_dev, art_inode, pthread_attr_setstacksize);
     if (!lsplt::CommitHook(cached_map_infos)) {
         LOGE("HookContext::hook_unloader failed");
+        return false;
     }
+    unloader_hooked = old_pthread_attr_setstacksize != nullptr;
+    return unloader_hooked;
 }
 
 void HookContext::restore_plt_hook() {
@@ -325,14 +340,14 @@ void HookContext::restore_plt_hook() {
 
 // -----------------------------------------------------------------
 
-void HookContext::hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods methods) {
+bool HookContext::hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods methods) {
     auto clazz = env->FindClass(clz);
     if (clazz == nullptr) {
         env->ExceptionClear();
         for (auto &method : methods) {
             method.fnPtr = nullptr;
         }
-        return;
+        return false;
     }
 
     vector<JNINativeMethod> hooks;
@@ -365,11 +380,29 @@ void HookContext::hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods meth
         native_method.fnPtr = original_method;
     }
 
-    if (hooks.empty()) return;
-    env->RegisterNatives(clazz, hooks.data(), hooks.size());
+    if (hooks.empty()) return false;
+    if (env->RegisterNatives(clazz, hooks.data(), hooks.size()) != JNI_OK ||
+        env->ExceptionCheck()) {
+        env->ExceptionClear();
+        // RegisterNatives may have installed a prefix before failing. Restore
+        // every resolved original before reporting failure; keep backups if
+        // rollback itself fails, since live hooks still reference them.
+        vector<JNINativeMethod> originals;
+        for (const auto &method : methods)
+            if (method.fnPtr) originals.push_back(method);
+        if (env->RegisterNatives(clazz, originals.data(), originals.size()) == JNI_OK) {
+            for (auto &method : methods) method.fnPtr = nullptr;
+        } else {
+            env->ExceptionClear();
+            LOGE("JNI hook rollback failed for %s", clz);
+        }
+        return false;
+    }
+    return true;
 }
 
-void HookContext::hook_zygote_jni() {
+bool HookContext::hook_zygote_jni() {
+    if (zygote_jni_hooked) return true;
     auto get_created_java_vms = reinterpret_cast<jint (*)(JavaVM **, jsize, jsize *)>(
         dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
     if (!get_created_java_vms) {
@@ -387,16 +420,16 @@ void HookContext::hook_zygote_jni() {
         }
         if (!get_created_java_vms) {
             LOGW("JNI_GetCreatedJavaVMs not found");
-            return;
+            return false;
         }
     }
     JavaVM *vm = nullptr;
     jsize num = 0;
     jint res = get_created_java_vms(&vm, 1, &num);
-    if (res != JNI_OK || vm == nullptr) return;
+    if (res != JNI_OK || num == 0 || vm == nullptr) return false;
     JNIEnv *env = nullptr;
     res = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
-    if (res != JNI_OK || env == nullptr) return;
+    if (res != JNI_OK || env == nullptr) return false;
 
     auto classMember = util::jni::FindClass(env, "java/lang/reflect/Member");
     if (classMember != nullptr)
@@ -407,19 +440,53 @@ void HookContext::hook_zygote_jni() {
         if (fieldId != nullptr)
             MODIFIER_NATIVE = util::jni::GetStaticIntField(env, classModifier, fieldId);
     }
-    if (member_getModifiers == nullptr || MODIFIER_NATIVE == 0) return;
+    if (member_getModifiers == nullptr || MODIFIER_NATIVE == 0) return false;
     if (!util::art::ArtMethod::Init(env)) {
         LOGE("failed to init ArtMethod");
-        return;
+        return false;
     }
-    hook_jni_methods(env, kZygote, zygote_methods);
+    // nativeSpecializeAppProcess exists from Android 10 onward, not on Android 8 or 9.
+    // https://github.com/aosp-mirror/platform_frameworks_base/blob/android-9.0.0_r1/core/jni/com_android_internal_os_Zygote.cpp#L951-L960
+    // https://github.com/aosp-mirror/platform_frameworks_base/blob/android-10.0.0_r1/core/jni/com_android_internal_os_Zygote.cpp#L1709-L1725
+    // Keep missing signatures fatal for the entrypoints supported by this release.
+    char sdk_value[PROP_VALUE_MAX] = {};
+    if (!__system_property_get("ro.build.version.sdk", sdk_value)) return false;
+    const int sdk = std::atoi(sdk_value);
+    if (sdk < 26) return false;
+    const std::array required_methods = {"nativeForkAndSpecialize", "nativeForkSystemServer",
+                                         "nativeSpecializeAppProcess"};
+    const size_t required_count = sdk >= 29 ? required_methods.size() : 2;
+
+    // Resolve the required entrypoint families before publishing any JNI hook.
+    auto clazz = env->FindClass(kZygote);
+    if (!clazz) {
+        env->ExceptionClear();
+        return false;
+    }
+    for (size_t i = 0; i < required_count; ++i) {
+        const char *name = required_methods[i];
+        bool found = false;
+        for (const auto &method : zygote_methods) {
+            if (strcmp(method.name, name) != 0) continue;
+            found = env->GetStaticMethodID(clazz, method.name, method.signature) != nullptr;
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (found) break;
+        }
+        if (!found) {
+            LOGE("no matching signature for %s", name);
+            env->DeleteLocalRef(clazz);
+            return false;
+        }
+    }
+    env->DeleteLocalRef(clazz);
+    if (!hook_jni_methods(env, kZygote, zygote_methods)) return false;
 
     // Each Zygote entrypoint has several version variants in the table and only one
     // resolves per device. If none of a method's variants resolves (e.g. a new OS
     // changed its native signature), that entrypoint is left unhooked and injection
     // silently breaks for the affected process class. Fail loudly instead.
-    for (const char *name :
-         {"nativeForkAndSpecialize", "nativeSpecializeAppProcess", "nativeForkSystemServer"}) {
+    for (size_t i = 0; i < required_count; ++i) {
+        const char *name = required_methods[i];
         bool hooked = false;
         for (const auto &method : zygote_methods) {
             if (method.fnPtr != nullptr && strcmp(method.name, name) == 0) {
@@ -427,9 +494,14 @@ void HookContext::hook_zygote_jni() {
                 break;
             }
         }
-        if (!hooked)
+        if (!hooked) {
             LOGE("no matching signature for %s; injection will not work on this build", name);
+            restore_zygote_hook(env);
+            return false;
+        }
     }
+    zygote_jni_hooked = true;
+    return true;
 }
 
 void HookContext::restore_zygote_hook(JNIEnv *env) {
@@ -438,9 +510,12 @@ void HookContext::restore_zygote_hook(JNIEnv *env) {
 
 // -----------------------------------------------------------------
 
-void hook_entry(void *start_addr, size_t block_size) {
+bool hook_entry(void *start_addr, size_t block_size) {
     g_hook = new HookContext(start_addr, block_size);
-    g_hook->hook_plt();
+    if (!g_hook->hook_plt()) {
+        g_hook->restore_plt_hook();
+        return false;
+    }
 
     uintptr_t reserved_base = 0;
     size_t reserved_size = 0;
@@ -461,6 +536,7 @@ void hook_entry(void *start_addr, size_t block_size) {
             "ptracer's size %zu",
             (void *) reserved_base, start_addr, block_size);
     }
+    return true;
 }
 
 void hookJniNativeMethods(JNIEnv *env, const char *clz, JNINativeMethod *methods, int numMethods) {
